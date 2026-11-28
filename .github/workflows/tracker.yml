@@ -1,0 +1,182 @@
+# Runs the tracker and publishes the site. This copy lives in the PUBLIC
+# treyda6/Quantreyda repo (public repos get unlimited free Actions minutes);
+# the code itself is pulled from the PRIVATE treyda6/Quantreyda-src repo with
+# a read-only token. Edit it in Quantreyda-src/site-runner/ and copy it over.
+#
+#   every day ~7am US Central   scrape new filings, email watchlist alerts, rebuild the site
+#   Sundays                     also run the backtest and send the weekly email
+#   "Run workflow" button       pick how much to do (default "quick"):
+#       quick         rebuild the site from the saved data, ~10 min. Use it to
+#                     see a code change live. Doesn't wait for a running update.
+#       new-filings   also pull new Congress and insider trades, digest and alerts, ~20 min
+#       full          everything the morning run does, 1.5h+
+#     tick "backfill" to fill history
+#
+# Settings it needs (this repo's Settings > Secrets and variables > Actions):
+#   SOURCE_TOKEN        fine-grained token: only Quantreyda-src, Contents read-only
+#                       (and Actions read-only, for the one-time database move)
+#   SEC_CONTACT_EMAIL   required by sec.gov (any email you read)
+#   SMTP_USER, SMTP_PASSWORD, EMAIL_TO   optional, for emails (see mailer.py)
+#   WATCHLIST           optional, e.g. "VTI MSFT COST"; never printed in the logs
+#   CONGRESS_API_KEY    optional
+# And Settings > Pages > Source: "GitHub Actions".
+#
+# Run logs here are public. The scripts don't print secrets or your watchlist
+# on GitHub, but don't add debug prints of private things.
+#
+# The database is kept between runs in this repo's Actions cache. The very
+# first run brings it over from Quantreyda-src (run its "export-db" workflow
+# first); without that, it starts over and the scrapers refill it.
+
+name: tracker
+on:
+  schedule:
+    - cron: "0 13 * * *"
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "How much to do"
+        type: choice
+        options: [quick, new-filings, full]
+        default: quick
+      backfill:
+        description: "Fill history (first run; slow, resumable)"
+        type: boolean
+        default: false
+      weekly:
+        description: "Also run the backtest and send the weekly email"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Runs that update the database take turns (they share one saved copy).
+# A quick run only reads it, so it has its own lane: it doesn't queue behind
+# a 1.5h update, and a newer quick run replaces an older one.
+concurrency:
+  group: ${{ (inputs.run == 'quick' && !inputs.backfill && !inputs.weekly) && 'tracker-site' || 'tracker' }}
+  cancel-in-progress: ${{ inputs.run == 'quick' && !inputs.backfill && !inputs.weekly }}
+
+jobs:
+  run:
+    if: github.repository == 'treyda6/Quantreyda'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      PYTHONUNBUFFERED: "1"  # log lines appear as they happen, with real timestamps
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+      EMAIL_TO: ${{ secrets.EMAIL_TO }}
+      WATCHLIST: ${{ secrets.WATCHLIST }}
+      CONGRESS_API_KEY: ${{ secrets.CONGRESS_API_KEY }}
+    steps:
+      - name: Get the code (private repo)
+        uses: actions/checkout@v4
+        with:
+          repository: treyda6/Quantreyda-src
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      - name: Restore database
+        id: db
+        uses: actions/cache/restore@v4
+        with:
+          path: congress_trades.duckdb
+          key: db-${{ github.run_id }}
+          restore-keys: db-
+
+      - name: First run here? Bring the database over from Quantreyda-src
+        id: moved
+        if: steps.db.outputs.cache-matched-key == ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          id=$(gh api "repos/treyda6/Quantreyda-src/actions/artifacts?name=quantreyda-db&per_page=1" --jq '.artifacts[0].id')
+          gh api "repos/treyda6/Quantreyda-src/actions/artifacts/$id/zip" > db.zip
+          unzip -o db.zip && rm db.zip
+          ls -l congress_trades.duckdb
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Backfill history
+        if: inputs.backfill || (steps.db.outputs.cache-matched-key == '' && steps.moved.outputs.ok != 'true')
+        # stop after ~4.5h so the database still gets saved; the next run resumes
+        run: timeout 270m python backfill.py || echo "backfill paused; resumes next run"
+
+      # The scheduled run has no inputs, so inputs.run is empty there: full.
+      - name: Daily update
+        if: inputs.run != 'quick'
+        continue-on-error: true  # one government site being down shouldn't skip the dashboard
+        run: timeout 60m python daily.py ${{ inputs.run == 'new-filings' && '--quick' || '' }}
+
+      - name: Lookup data for any stock, ETF or mutual fund
+        # symbols daily, SEC financials weekly, then Yahoo prices until the
+        # budget runs out (the first fill takes a few days, then it's a top-up).
+        # Skipped on backfill runs, which already use most of the job's time.
+        # Morning run and "full" only.
+        if: ${{ inputs.run != 'quick' && inputs.run != 'new-filings' && !inputs.backfill && steps.db.outputs.cache-matched-key != '' }}
+        continue-on-error: true
+        run: timeout 50m python lookup.py --minutes 40
+
+      - name: Is it Sunday?
+        id: day
+        run: echo "sunday=$([ "$(date -u +%u)" = 7 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Weekly backtest and email
+        # the Sunday morning run, or when ticked (a manual run on a Sunday
+        # doesn't resend the weekly email)
+        if: (steps.day.outputs.sunday == 'true' && github.event_name == 'schedule') || inputs.weekly
+        continue-on-error: true  # a failed email mustn't stop the site from rebuilding
+        run: |
+          timeout 60m python backtest.py || echo "backtest failed; keeping last week's"
+          timeout 30m python leaders.py || echo "leaderboard failed; keeping last week's"
+          python weekly.py
+
+      - name: Build dashboard
+        run: python dashboard.py
+
+      - name: Headlines (a starting copy; news.yml refreshes them hourly)
+        continue-on-error: true
+        run: timeout 10m python headlines.py site/tracked.json site/news.json
+
+      - name: Add the investing course
+        run: mkdir -p site/course && cp course/* site/course/
+
+      - name: Save database
+        # a quick run didn't change it (and may overlap an update that will save)
+        if: always() && (inputs.run != 'quick' || inputs.backfill || inputs.weekly || steps.db.outputs.cache-matched-key == '')
+        # (the first run here always saves, so a moved-over database is kept)
+        uses: actions/cache/save@v4
+        with:
+          path: congress_trades.duckdb
+          key: db-${{ github.run_id }}
+
+      - name: Check the site before publishing
+        run: |
+          touch site/.nojekyll
+          big=$(find site -type f -size +95M)
+          if [ -n "$big" ]; then echo "Files too big for Pages: $big"; exit 1; fi
+          du -sh site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: run
+    if: github.repository == 'treyda6/Quantreyda'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
