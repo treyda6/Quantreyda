@@ -96,11 +96,15 @@ jobs:
 
       - name: First run here? Bring the database over from Quantreyda-src
         id: moved
-        if: steps.db.outputs.cache-matched-key == ''
+        # also when the saved copy is only a stub (a first run here that was stopped early)
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
         run: |
+          if [ "$(stat -c %s congress_trades.duckdb 2>/dev/null || echo 0)" -gt 5000000 ]; then
+            echo "database already here"; exit 0
+          fi
+          rm -f congress_trades.duckdb
           id=$(gh api "repos/treyda6/Quantreyda-src/actions/artifacts?name=quantreyda-db&per_page=1" --jq '.artifacts[0].id')
           gh api "repos/treyda6/Quantreyda-src/actions/artifacts/$id/zip" > db.zip
           unzip -o db.zip && rm db.zip
@@ -108,7 +112,7 @@ jobs:
           echo "ok=true" >> "$GITHUB_OUTPUT"
 
       - name: Backfill history
-        if: inputs.backfill || (steps.db.outputs.cache-matched-key == '' && steps.moved.outputs.ok != 'true')
+        if: inputs.backfill || (steps.moved.outcome == 'failure')
         # stop after ~4.5h so the database still gets saved; the next run resumes
         run: timeout 270m python backfill.py || echo "backfill paused; resumes next run"
 
@@ -123,7 +127,7 @@ jobs:
         # budget runs out (the first fill takes a few days, then it's a top-up).
         # Skipped on backfill runs, which already use most of the job's time.
         # Morning run and "full" only.
-        if: ${{ inputs.run != 'quick' && inputs.run != 'new-filings' && !inputs.backfill && steps.db.outputs.cache-matched-key != '' }}
+        if: ${{ inputs.run != 'quick' && inputs.run != 'new-filings' && !inputs.backfill && steps.moved.outcome == 'success' }}
         continue-on-error: true
         run: timeout 50m python lookup.py --minutes 40
 
@@ -152,7 +156,7 @@ jobs:
 
       - name: Save database
         # a quick run didn't change it (and may overlap an update that will save)
-        if: always() && (inputs.run != 'quick' || inputs.backfill || inputs.weekly || steps.db.outputs.cache-matched-key == '')
+        if: always() && (inputs.run != 'quick' || inputs.backfill || inputs.weekly || steps.moved.outputs.ok == 'true' || steps.moved.outcome == 'failure')
         # (the first run here always saves, so a moved-over database is kept)
         uses: actions/cache/save@v4
         with:
