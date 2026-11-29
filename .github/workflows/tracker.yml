@@ -25,8 +25,8 @@
 # on GitHub, but don't add debug prints of private things.
 #
 # The database is kept between runs in this repo's Actions cache. The very
-# first run brings it over from Quantreyda-src (run its "export-db" workflow
-# first); without that, it starts over and the scrapers refill it.
+# first run brought it over from Quantreyda-src (a one-time export, done
+# Nov 2026). If the cache is ever lost, the next run refills it (backfill).
 
 name: tracker
 on:
