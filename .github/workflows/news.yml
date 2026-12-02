@@ -20,7 +20,10 @@
 name: news
 on:
   schedule:
-    - cron: "17 * * * *"  # GitHub can run scheduled jobs a few minutes late
+    # Twice an hour: GitHub has been dropping most hourly runs (about two a day
+    # got through in late Nov 2026). A run takes about a minute.
+    - cron: "17 * * * *"
+    - cron: "47 * * * *"
   workflow_dispatch:
 
 permissions:

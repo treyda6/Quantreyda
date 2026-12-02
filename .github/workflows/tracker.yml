@@ -3,7 +3,8 @@
 # the code itself is pulled from the PRIVATE treyda6/Quantreyda-src repo with
 # a read-only token. Edit it in Quantreyda-src/site-runner/ and copy it over.
 #
-#   every day ~7am US Central   scrape new filings, email watchlist alerts, rebuild the site
+#   every day ~7am US Central   (backups ~10am and ~1:40pm if GitHub skips it)
+#                               scrape new filings, email watchlist alerts, rebuild the site
 #   Sundays                     also run the backtest and send the weekly email
 #   "Run workflow" button       pick how much to do (default "quick"):
 #       quick         rebuild the site from the saved data, ~10 min. Use it to
@@ -31,7 +32,12 @@
 name: tracker
 on:
   schedule:
+    # GitHub often starts scheduled runs hours late or drops them (no run at all
+    # on Nov 30 2026), so there are two backup times. The "gate" job below lets
+    # only the first of the day that gets through do the work.
     - cron: "0 13 * * *"
+    - cron: "10 16 * * *"
+    - cron: "40 19 * * *"
   workflow_dispatch:
     inputs:
       run:
@@ -61,8 +67,32 @@ concurrency:
   cancel-in-progress: ${{ inputs.run == 'quick' && !inputs.backfill && !inputs.weekly }}
 
 jobs:
-  run:
+  gate:
+    # A scheduled run goes ahead only if no scheduled run today has already
+    # worked (or is still going). Manual runs always go ahead.
     if: github.repository == 'treyda6/Quantreyda'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      go: ${{ steps.check.outputs.go }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != schedule ]; then echo "go=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          today=$(date -u +%F)
+          done=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tracker.yml/runs?event=schedule&created=$today&per_page=50" \
+                   --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.conclusion == \"success\" or .status != \"completed\"))] | length" \
+                 || echo 0)  # can't tell: run anyway
+          echo "scheduled runs already done or going today: $done"
+          echo "go=$([ "${done:-0}" -gt 0 ] && echo false || echo true)" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: gate
+    if: github.repository == 'treyda6/Quantreyda' && needs.gate.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 340
     env:
